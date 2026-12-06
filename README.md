@@ -157,10 +157,32 @@ How a payment resolves:
    **and pinned** — verify the pin against the window, send. One transfer.
 2. **Operator known, pins given, none for it** — `ReasonNoPinForOperator`.
 3. **Operator known, no pins** — cheapest in-window product from the catalogue.
-4. **Operator not determined, pins given** — try each pinned candidate until one
+4. **Lookup inconclusive, pins given** — try each pinned candidate until one
    accepts the account. This is *discovery*: an account belongs to exactly one
    operator, and sending is what settles which.
-5. **Operator not determined, no pins** — `ReasonOperatorNotDetermined`.
+5. **Lookup inconclusive, no pins** — `ReasonOperatorNotDetermined`, wrapping an
+   `*InconclusiveLookupError`.
+
+"Inconclusive" means the lookup **succeeded** without naming exactly one
+operator, and `Resolution.LookupReason` says which way:
+
+| `LookupReason` | lookup answer |
+|---|---|
+| `NoOperator` | ResultCode 1, zero Items (also junk input, and every number on an account that serves no products) |
+| `SeveralOperators` | ResultCode 1, more than one Item (`InconclusiveLookupError.Candidates` lists them) |
+| `NearestMatch` | ResultCode 2 / `NearestMatch` |
+
+A lookup that **failed** is not inconclusive. A revoked key
+(`AuthenticationFailed`), a transport fault, a deadline, `RateLimited` or any
+other error is returned as the lookup's `*Error`, before any catalogue fetch or
+transfer, with or without pins.
+
+```go
+var inc *dingconnect.InconclusiveLookupError
+if errors.As(err, &inc) {
+    // inc.Reason, inc.Candidates: why the operator was not determined
+}
+```
 
 The catalogue is cached per client (`WithCatalogueTTL`, 6h by default), so
 verifying a pin is a local lookup and the common path costs one `SendTransfer`.

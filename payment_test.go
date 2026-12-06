@@ -3,6 +3,7 @@ package dingconnect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,10 +21,17 @@ import (
 
 // payAPI is a stub DingConnect that records what it was asked for.
 type payAPI struct {
-	products  []Product
-	lookup    string // GetAccountLookup body; empty means "no operator resolved"
-	transfers map[string]stubResponse
-	fallback  *stubResponse
+	products []Product
+	lookup   string // GetAccountLookup body; empty means "no operator resolved"
+	// lookupResp, when set, replaces lookup with any status and body, so a
+	// failed lookup can be served.
+	lookupResp *stubResponse
+	// lookupFault closes the connection without a response.
+	lookupFault bool
+	// lookupStall holds the lookup until the request's context is done.
+	lookupStall bool
+	transfers   map[string]stubResponse
+	fallback    *stubResponse
 
 	sends       []SendTransferRequest
 	productCall int
@@ -64,6 +72,21 @@ func (a *payAPI) client(t *testing.T, opts ...Option) *Client {
 
 		case strings.HasSuffix(r.URL.Path, "/GetAccountLookup"):
 			a.lookupCall++
+			switch {
+			case a.lookupFault:
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			case a.lookupStall:
+				<-r.Context().Done()
+				return
+			case a.lookupResp != nil:
+				w.WriteHeader(a.lookupResp.status)
+				fmt.Fprint(w, a.lookupResp.body)
+				return
+			}
 			w.WriteHeader(200)
 			if a.lookup == "" {
 				fmt.Fprint(w, `{"CountryIso":"AR","Items":[],"ResultCode":1,"ErrorCodes":[]}`)
@@ -476,6 +499,10 @@ func TestPayOperatorNotDeterminedAndNoPins(t *testing.T) {
 	if re.Reason != ReasonOperatorNotDetermined {
 		t.Errorf("Reason = %q, want %q", re.Reason, ReasonOperatorNotDetermined)
 	}
+	var inc *InconclusiveLookupError
+	if !errors.As(err, &inc) || inc.Reason != LookupNoOperator {
+		t.Errorf("err = %v, want it to wrap an inconclusive %q lookup", err, LookupNoOperator)
+	}
 	if len(api.sends) != 0 {
 		t.Errorf("sent %v, want nothing", api.sentSkus())
 	}
@@ -841,6 +868,9 @@ func TestPayTreatsMultipleLookupItemsAsInconclusive(t *testing.T) {
 	if res.Resolution.Path != PathDiscovery {
 		t.Errorf("Path = %q, want %q -- an ambiguous lookup falls back to discovery",
 			res.Resolution.Path, PathDiscovery)
+	}
+	if res.Resolution.LookupReason != LookupSeveralOperators {
+		t.Errorf("LookupReason = %q, want %q", res.Resolution.LookupReason, LookupSeveralOperators)
 	}
 }
 
