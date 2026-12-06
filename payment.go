@@ -2,6 +2,7 @@ package dingconnect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -153,6 +154,10 @@ type Resolution struct {
 	// is worth surfacing even though the money has already moved.
 	Delivered float64 `json:"Delivered,omitempty"`
 	Currency  string  `json:"Currency,omitempty"`
+	// LookupReason says why GetAccountLookup did not settle the operator. Set
+	// whenever the lookup was inconclusive, including on a discovery payment
+	// that went on to succeed, so a caller can see why it took discovery.
+	LookupReason LookupReason `json:"LookupReason,omitempty"`
 	// Attempts is populated on the discovery path, one entry per candidate.
 	Attempts []Attempt `json:"Attempts,omitempty"`
 }
@@ -209,16 +214,85 @@ type ResolutionError struct {
 	Message string
 	// Resolution is what was known at the point of failure.
 	Resolution Resolution
+	// Err is the cause, if any. For ReasonOperatorNotDetermined it is the
+	// *InconclusiveLookupError saying why the lookup did not settle it.
+	Err error
 }
 
 func (e *ResolutionError) Error() string {
 	return fmt.Sprintf("dingconnect: %s: %s", e.Reason, e.Message)
 }
 
-// IsResolutionError reports whether err is a *ResolutionError, and returns it.
+func (e *ResolutionError) Unwrap() error { return e.Err }
+
+// IsResolutionError reports whether err is, or wraps, a *ResolutionError, and
+// returns it.
 func IsResolutionError(err error) (*ResolutionError, bool) {
-	e, ok := err.(*ResolutionError)
+	var e *ResolutionError
+	ok := errors.As(err, &e)
 	return e, ok
+}
+
+// LookupReason says why GetAccountLookup did not name exactly one operator.
+type LookupReason string
+
+const (
+	// LookupNoOperator: ResultCode 1 with zero Items. This is also how the
+	// lookup answers junk input, and every number when the account serves no
+	// products.
+	LookupNoOperator LookupReason = "NoOperator"
+	// LookupSeveralOperators: ResultCode 1 with more than one Item. Routine
+	// wherever operators share a number range, e.g. all of Honduras and
+	// Morocco.
+	LookupSeveralOperators LookupReason = "SeveralOperators"
+	// LookupNearestMatch: ResultCode 2 / NearestMatch. The number normalised
+	// but no operator resolved.
+	LookupNearestMatch LookupReason = "NearestMatch"
+)
+
+// InconclusiveLookupError means GetAccountLookup succeeded but did not settle
+// the operator.
+//
+// It is the only lookup outcome that lets Pay fall back to discovery over the
+// pins, and it is produced on purpose in exactly one place (detectOperator).
+// Every other lookup error -- a revoked key, a transport fault, a deadline,
+// RateLimited, anything DingConnect adds later -- stops the payment before any
+// transfer. Advancing is an allow-list, as in decideCascade.
+type InconclusiveLookupError struct {
+	Reason     LookupReason
+	CountryIso string
+	// Candidates are the provider codes the lookup returned, for
+	// LookupSeveralOperators.
+	Candidates []string
+	// Err is the underlying *Error for LookupNearestMatch, else nil.
+	Err error
+}
+
+func (e *InconclusiveLookupError) Error() string {
+	msg := "dingconnect: operator lookup inconclusive: " + string(e.Reason)
+	if len(e.Candidates) > 0 {
+		msg += " (" + strings.Join(e.Candidates, ", ") + ")"
+	}
+	return msg
+}
+
+func (e *InconclusiveLookupError) Unwrap() error { return e.Err }
+
+// describe says in words what the lookup found, for error messages. Nil-safe:
+// a lookup whose single Item had an empty ProviderCode reaches
+// ReasonOperatorNotDetermined without one.
+func (e *InconclusiveLookupError) describe() string {
+	if e == nil {
+		return "the lookup found no operator"
+	}
+	switch e.Reason {
+	case LookupSeveralOperators:
+		return fmt.Sprintf("the lookup returned %d operators (%s)", len(e.Candidates), strings.Join(e.Candidates, ", "))
+	case LookupNearestMatch:
+		return "the lookup returned only a nearest match"
+	default:
+		return "the lookup found no operator"
+	}
 }
 
 func resolutionErr(reason ResolutionReason, res Resolution, format string, a ...any) *ResolutionError {
@@ -244,10 +318,15 @@ func resolutionErr(reason ResolutionReason, res Resolution, format string, a ...
 //  2. Operator known, pins supplied, none for it: ReasonNoPinForOperator.
 //  3. Operator known, no pins: resolve the cheapest in-window product from the
 //     catalogue and send. One transfer.
-//  4. Operator not determined, pins supplied: try each pinned candidate until
-//     one accepts the account. This is discovery, not routing -- exactly one of
-//     them is the account's operator, and sending is what settles it.
-//  5. Operator not determined, no pins: ReasonOperatorNotDetermined.
+//  4. Lookup inconclusive (see InconclusiveLookupError), pins supplied: try
+//     each pinned candidate until one accepts the account. This is discovery,
+//     not routing -- exactly one of them is the account's operator, and sending
+//     is what settles it.
+//  5. Lookup inconclusive, no pins: ReasonOperatorNotDetermined, wrapping the
+//     *InconclusiveLookupError.
+//
+// A lookup that FAILED is not inconclusive: its *Error is returned before any
+// catalogue fetch or transfer.
 //
 // A completed transfer is returned with a nil error. Every other outcome
 // returns a populated PayResult alongside either a *ResolutionError (we
@@ -261,12 +340,20 @@ func (c *Client) Pay(ctx context.Context, req PayRequest) (PayResult, error) {
 	}
 
 	operator, country := req.Operator, ""
+	var inconclusive *InconclusiveLookupError
 	if operator == "" {
-		operator, country = c.detectOperator(ctx, req.AccountNumber)
+		operator, country, err = c.detectOperator(ctx, req.AccountNumber)
+		if err != nil && !errors.As(err, &inconclusive) {
+			out.Resolution = Resolution{CountryIso: country, Currency: req.AmountCurrency}
+			return out, err
+		}
 	}
 	res := Resolution{Operator: operator, CountryIso: country, Currency: req.AmountCurrency}
+	if inconclusive != nil {
+		res.LookupReason = inconclusive.Reason
+	}
 
-	candidates, err := c.resolveCandidates(ctx, req, pins, operator, &res)
+	candidates, err := c.resolveCandidates(ctx, req, pins, operator, inconclusive, &res)
 	if err != nil {
 		out.Resolution = res
 		return out, err
@@ -339,7 +426,10 @@ func (r PayRequest) validate() (map[string]OperatorPin, error) {
 func operatorKey(s string) string { return strings.ToUpper(strings.TrimSpace(s)) }
 
 // resolveCandidates turns a validated request into the transfers to attempt.
-func (c *Client) resolveCandidates(ctx context.Context, req PayRequest, pins map[string]OperatorPin, operator string, res *Resolution) ([]candidate, error) {
+//
+// inconclusive is non-nil exactly when operator is empty because the lookup did
+// not settle it.
+func (c *Client) resolveCandidates(ctx context.Context, req PayRequest, pins map[string]OperatorPin, operator string, inconclusive *InconclusiveLookupError, res *Resolution) ([]candidate, error) {
 	if operator != "" {
 		if len(pins) > 0 {
 			pin, ok := pins[operatorKey(operator)]
@@ -377,8 +467,11 @@ func (c *Client) resolveCandidates(ctx context.Context, req PayRequest, pins map
 	}
 
 	if len(pins) == 0 {
-		return nil, resolutionErr(ReasonOperatorNotDetermined, *res,
-			"could not determine the operator for %s and no operators are pinned to try", req.AccountNumber)
+		e := resolutionErr(ReasonOperatorNotDetermined, *res,
+			"could not determine the operator for %s: %s and no operators are pinned to try",
+			req.AccountNumber, inconclusive.describe())
+		e.Err = inconclusive
+		return nil, e
 	}
 
 	skus := make([]string, 0, len(pins))
@@ -859,26 +952,39 @@ func availability(catalogue []Product, operator, otherCurrency string) string {
 
 // detectOperator resolves an account number to its operator.
 //
-// Returns an empty operator when detection is INCONCLUSIVE rather than failed,
-// which is not an error: the caller falls back to discovery over the pins.
-// Inconclusive covers a lookup that errored, returned nothing, returned a
-// NearestMatch partial, or returned several operators.
+// It returns an operator or an error, never neither. A lookup that succeeded
+// without naming exactly one operator returns an *InconclusiveLookupError,
+// which is the only error Pay may fall back to discovery on. Any other lookup
+// error is returned as it came, because discovery after a revoked key or a
+// RateLimited would either fail identically or send where it must not.
 //
 // Several Items is a data quirk, not a decision to make. An account number
 // belongs to one operator, so there is never a choice between several correct
 // answers; declining to arbitrate and letting a transfer settle it is the only
 // approach that cannot pick wrong.
-func (c *Client) detectOperator(ctx context.Context, accountNumber string) (operator, country string) {
+func (c *Client) detectOperator(ctx context.Context, accountNumber string) (operator, country string, err error) {
 	lookup, err := c.AccountLookup(ctx, accountNumber)
-	if err != nil {
-		// Includes the NearestMatch partial, which surfaces as an error: the
-		// number normalised but no operator resolved.
-		return "", lookup.CountryIso
+	country = lookup.CountryIso
+	switch {
+	case IsNearestMatch(err):
+		return "", country, &InconclusiveLookupError{Reason: LookupNearestMatch, CountryIso: country, Err: err}
+	case err != nil:
+		return "", country, err
+	case len(lookup.Items) == 0:
+		return "", country, &InconclusiveLookupError{Reason: LookupNoOperator, CountryIso: country}
+	case len(lookup.Items) > 1:
+		return "", country, &InconclusiveLookupError{
+			Reason: LookupSeveralOperators, CountryIso: country, Candidates: providerCodes(lookup.Items)}
 	}
-	if len(lookup.Items) != 1 {
-		return "", lookup.CountryIso
+	return lookup.Items[0].ProviderCode, country, nil
+}
+
+func providerCodes(items []AccountLookupItem) []string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.ProviderCode
 	}
-	return lookup.Items[0].ProviderCode, lookup.CountryIso
+	return out
 }
 
 // catalogueCache is a TTL cache of product-catalogue slices, held per Client.

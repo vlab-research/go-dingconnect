@@ -133,6 +133,34 @@ pin, moves no money, and fails with `AccountNumberInvalid` verbatim.
 returns for its numbers. More than one means every payment there takes the
 discovery path.
 
+### What `GetAccountLookup` answers (measured 2026-12-06)
+
+Read-only probes, with an account key that serves no products and with a bad
+key:
+
+| input | HTTP | body |
+|---|---|---|
+| junk (`abc`, `123`), unassigned country codes, too-long numbers | 200 | `Items: []`, ResultCode 1, no `CountryIso` |
+| real-shaped numbers, on an account with no products | 200 | the same |
+| empty `accountNumber` | 400 | ResultCode 4, `ParameterMissing` (context `AccountNumber`) |
+| any number, bad key | 401 | ResultCode 4, `AuthenticationFailed` |
+
+So the lookup reports junk as a *successful empty answer*, not as
+`AccountNumberInvalid` or `NearestMatch`, and appears to be scoped to the
+account's own catalogue. A serving account returns Items for its countries
+(two for every Honduran number; a bundles and a main code for each Moroccan
+one).
+
+`Pay` treats only the successful shapes (zero Items, several Items,
+NearestMatch) as inconclusive, through `InconclusiveLookupError`. Every lookup
+error stops the payment: before this was enforced, a revoked key turned every
+declared-amount payment into `OperatorNotDetermined`, which fly reports to the
+respondent as a bad number. `lookup_test.go`.
+
+Still unverified with a serving account: that an unknown number comes back as
+empty Items (ResultCode 1) and not as NearestMatch (ResultCode 2). Either is
+treated as inconclusive, so the answer changes no behaviour.
+
 ### Unverified: `DistributorRef` length and charset
 
 `MaxDistributorRefLen` is **64, and that number is a guess.** DingConnect
